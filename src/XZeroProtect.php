@@ -26,6 +26,7 @@ class XZeroProtect
     public RuleEngine      $rules;
     public Logger          $logger;
     public ?ApacheBlocker  $apache = null;
+    public ?NginxBlocker   $nginx  = null;
     public CrawlerVerifier $crawlers;
     public VisitFilter     $visits;
     public BotDetector     $bots;
@@ -100,6 +101,13 @@ class XZeroProtect
         if (!empty($config['apache_blocking'])) {
             $htPath       = $config['htaccess_path'] ?? $this->defaultHtaccessPath();
             $this->apache = new ApacheBlocker($htPath);
+        }
+
+        // nginx blocker
+        if (!empty($config['nginx_blocking'])) {
+            $denyPath    = $config['nginx_deny_path'] ?? $storagePath . '/nginx-deny.conf';
+            $onChange    = $config['nginx_on_change'] ?? null;
+            $this->nginx = new NginxBlocker($denyPath, is_callable($onChange) ? $onChange : null);
         }
     }
 
@@ -233,6 +241,32 @@ class XZeroProtect
     // -------------------------------------------------------------------------
     // Manual controls
     // -------------------------------------------------------------------------
+
+    /**
+     * Rewrites the nginx deny file from the current permanent bans.
+     *
+     * Runs by itself when auto-ban makes a ban permanent. Call it after
+     * banning someone permanently by hand or lifting a ban, since neither goes
+     * through auto-ban. Temporary bans are left out on purpose: the file is
+     * only rewritten when a ban changes, so an entry for a temporary ban would
+     * outlive it.
+     *
+     * @return bool true when the file changed; false when it already matched,
+     *              or nginx blocking is off
+     */
+    public function syncNginx(): bool
+    {
+        if ($this->nginx === null) {
+            return false;
+        }
+
+        $permanent = array_keys(array_filter(
+            $this->ip->getAllBans(),
+            fn(array $ban): bool => ($ban['expires'] ?? null) === 0
+        ));
+
+        return $this->nginx->sync($permanent);
+    }
 
     /**
      * Enable or disable a specific check.
@@ -415,6 +449,11 @@ class XZeroProtect
                 if ($this->apache !== null && $finalDuration === 0) {
                     $allBans = array_keys($this->ip->getAllBans());
                     $this->apache->sync($allBans);
+                }
+
+                // Same for nginx: its deny file only ever holds permanent bans
+                if ($this->nginx !== null && $finalDuration === 0) {
+                    $this->syncNginx();
                 }
 
                 $this->block($request, $type, 'Auto-banned after ' . $violations . ' violations');
