@@ -19,7 +19,7 @@ namespace Webrium\XZeroProtect;
  *
  * The file is owned entirely by this class and is overwritten as a whole.
  */
-class NginxBlocker
+class NginxBlocker implements BlockerInterface
 {
     private string $path;
 
