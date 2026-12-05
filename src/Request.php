@@ -44,7 +44,9 @@ class Request
      */
     public function __construct(array $trustedProxies = [])
     {
-        $this->ip        = $this->resolveIp($trustedProxies);
+        // One spelling per address, so a ban, a rate counter and a violation
+        // record made for it always land on the same file.
+        $this->ip        = IPManager::normalize($this->resolveIp($trustedProxies));
         $this->uri       = $_SERVER['REQUEST_URI']       ?? '/';
         $this->method    = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
         $this->userAgent = $_SERVER['HTTP_USER_AGENT']   ?? '';
