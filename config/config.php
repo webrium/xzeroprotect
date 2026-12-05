@@ -38,7 +38,10 @@ return [
     | to a file of `deny` directives that you include once from your nginx
     | config, so nginx refuses them before PHP runs:
     |
-    |     include /path/to/nginx-deny.conf;
+    |     include /path/to/xzeroprotect/*.conf;
+    |
+    | Use a wildcard: nginx will not start when an exact include path does not
+    | exist yet, and while it is down no request can create the file.
     |
     | nginx only reads it on start or reload. nginx_on_change is called after
     | the file actually changed — use it to trigger that reload; the package
