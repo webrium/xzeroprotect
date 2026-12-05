@@ -223,16 +223,52 @@ return [
     |--------------------------------------------------------------------------
     | Logging
     |--------------------------------------------------------------------------
-    | auto_cleanup : sweep rotated .bak files older than keep_days, driven by
-    |                real log-write traffic (at most once/day) instead of a
-    |                system cron. Turn off only if you already run your own
-    |                cleanup (cron, logrotate, ...) and want to skip the check.
+    | A log that keeps up with every request of an attack is itself a risk on a
+    | small host, so its volume is bounded. Blocking is never affected — only
+    | what is written down.
+    |
+    | max_files      : rotated files kept; the oldest are deleted first
+    | per_ip_limit   : lines one IP may write per violation type, per
+    |                  per_ip_window; the next line it may write says how many
+    |                  were left out
+    | max_per_minute : lines per minute across every address
+    | auto_cleanup   : sweep rotated .bak files older than keep_days, driven by
+    |                  real log-write traffic (at most once/day) instead of a
+    |                  system cron. Turn off only if you already run your own
+    |                  cleanup (cron, logrotate, ...) and want to skip the check.
+    |
+    | Worst case on disk: (max_files + 1) x max_file_size = 60 MB by default.
+    | A limit of 0 turns that limit off.
     */
     'log' => [
         'enabled'        => true,
         'max_file_size'  => 10,   // MB — rotate when exceeded
+        'max_files'      => 5,    // rotated files kept, oldest deleted first (0 = keep all)
         'keep_days'      => 30,
         'auto_cleanup'   => true,
+        'per_ip_limit'   => 10,   // lines per IP and violation type per per_ip_window (0 = no limit)
+        'per_ip_window'  => 60,   // seconds
+        'max_per_minute' => 600,  // lines per minute across all addresses (0 = no limit)
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Housekeeping
+    |--------------------------------------------------------------------------
+    | The rate-limit and violation counters are one small file per address.
+    | Once their window has passed they count for nothing, but nothing else
+    | removes them, so a site that is scanned for long enough ends up with a
+    | file — a disk block and an inode — for every address that ever asked.
+    | This sweeps the expired ones on real traffic, no cron needed.
+    |
+    | interval    : seconds between sweeps
+    | max_deletes : files removed per sweep, so one request never pays for a
+    |               huge backlog; the next request carries on
+    */
+    'housekeeping' => [
+        'enabled'     => true,
+        'interval'    => 3600,
+        'max_deletes' => 5000,
     ],
 
 ];
