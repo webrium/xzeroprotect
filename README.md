@@ -582,7 +582,7 @@ nginx has no `.htaccess`, so there is nothing to write into per request. With `n
 ```php
 $firewall = XZeroProtect::init([
     'nginx_blocking'  => true,
-    'nginx_deny_path' => '/etc/nginx/xzeroprotect-deny.conf',  // PHP must be able to write here
+    'nginx_deny_path' => '/etc/nginx/xzeroprotect/deny.conf',  // PHP must be able to write this directory
     'nginx_on_change' => function (array $ips): void {
         // Called after the file actually changed. Trigger a reload here.
     },
@@ -591,7 +591,7 @@ $firewall = XZeroProtect::init([
 
 ```nginx
 server {
-    include /etc/nginx/xzeroprotect-deny.conf;
+    include /etc/nginx/xzeroprotect/*.conf;
     # ...
 }
 ```
@@ -612,7 +612,8 @@ Things that differ from Apache:
 - **nginx reads the file only on start or reload.** A new ban is enforced by nginx after the next reload; until then the request reaches PHP, where the ban is enforced as before. `nginx_on_change` is the hook for the reload. The package never runs a command itself — PHP normally does not run as a user allowed to reload nginx — so how you trigger it (a root-owned watcher, a `sudoers` rule for `nginx -s reload`, …) is up to you. The hook runs only when the set of bans really changed, so it is once per new permanent ban, not once per request.
 - **Only permanent bans are written.** The file is rewritten when a ban changes, not when one expires, so an entry for a temporary ban would outlive it. Temporary bans are enforced by PHP alone.
 - **The file follows every permanent ban by itself** — auto-ban, `$firewall->ip->banPermanent()` and `unban()` alike.
-- **The file must exist for nginx to start,** so it is created on the first request even when no IP is banned. PHP has to be able to write its directory.
+- **Include it with a wildcard, as above.** nginx refuses to start when an exact `include` path does not exist — and while nginx is down, no request can reach PHP to create the file. A wildcard that matches nothing is not an error, so nginx starts before the first ban, and picks the file up on the next reload. Give the file a directory of its own so the wildcard matches nothing else; the temporary file used to replace it atomically ends in `.tmp`, so the wildcard never sees a half-written one. If you prefer an exact path, create the file once (`touch`) before adding the `include`.
+- **PHP has to be able to write that directory.** The file is created on the first request even when no IP is banned.
 - **Only valid IP addresses and CIDR ranges are written.** Each entry becomes a line of nginx configuration, so anything else is dropped rather than risk an injected directive. The file is replaced atomically, so a reload never reads half of it.
 
 ```php
