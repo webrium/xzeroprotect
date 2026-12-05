@@ -84,7 +84,11 @@ class XZeroProtect
             (bool) ($config['log']['enabled']       ?? true),
             (int)  ($config['log']['max_file_size'] ?? 10),
             (int)  ($config['log']['keep_days']     ?? 30),
-            (bool) ($config['log']['auto_cleanup']  ?? true)
+            (bool) ($config['log']['auto_cleanup']  ?? true),
+            (int)  ($config['log']['max_files']      ?? 5),
+            (int)  ($config['log']['per_ip_limit']   ?? 10),
+            (int)  ($config['log']['per_ip_window']  ?? 60),
+            (int)  ($config['log']['max_per_minute'] ?? 600)
         );
 
         // Visitor tracking
@@ -162,6 +166,8 @@ class XZeroProtect
         if ($this->mode === self::MODE_OFF) {
             return;
         }
+
+        $this->housekeeping();
 
         $request = new Request($this->config['trusted_proxies'] ?? []);
 
@@ -278,6 +284,33 @@ class XZeroProtect
 
         // All checks passed — this is a real visit
         $this->recordVisit($request);
+    }
+
+    /**
+     * Removes rate-limit and violation files that have expired. They are
+     * created one per address and have no other way to go away.
+     *
+     * Runs on real traffic at most once per interval, so it needs no cron and
+     * costs one stat() on every other request. Each pass stops after
+     * max_deletes files; if that left some behind, the next request carries on.
+     */
+    private function housekeeping(): void
+    {
+        $settings = $this->config['housekeeping'] ?? [];
+
+        if (empty($settings['enabled']) || !$this->storage->dueForHousekeeping((int) ($settings['interval'] ?? 3600))) {
+            return;
+        }
+
+        $complete = $this->storage->cleanupCounters(
+            max($this->rateLimit->getWindow(), 60),
+            max((int) ($this->autoBan['violation_window'] ?? 3600), 60),
+            (int) ($settings['max_deletes'] ?? 5000)
+        );
+
+        if (!$complete) {
+            $this->storage->housekeepingUnfinished();
+        }
     }
 
     // -------------------------------------------------------------------------

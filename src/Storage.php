@@ -24,6 +24,9 @@ class Storage
     // Minimum time between automatic log-cleanup runs (see dueForLogCleanup()).
     private const LOG_CLEANUP_INTERVAL = 86400;
 
+    // Files the per-key log counters are spread over.
+    private const THROTTLE_BUCKETS = 64;
+
     public function __construct(string $basePath)
     {
         $this->basePath = rtrim($basePath, '/\\');
@@ -342,13 +345,19 @@ class Storage
     // Logging
     // -------------------------------------------------------------------------
 
-    public function appendLog(array $entry, int $maxSizeMb = 10): void
+    /**
+     * @param int $maxFiles Rotated .bak files to keep, oldest removed first.
+     *                      0 keeps them all (until cleanupLogs() ages them out).
+     */
+    public function appendLog(array $entry, int $maxSizeMb = 10, int $maxFiles = 0): void
     {
         $file = $this->dir(self::DIR_LOGS) . '/attacks.log';
 
         // Rotate if oversized
         if (file_exists($file) && filesize($file) > $maxSizeMb * 1024 * 1024) {
-            rename($file, $file . '.' . date('Ymd_His') . '.bak');
+            if (@rename($file, $this->uniqueBackupName($file))) {
+                $this->pruneBackups($maxFiles);
+            }
         }
 
         $line = date('Y-m-d H:i:s') . ' | ' . implode(' | ', [
@@ -360,6 +369,239 @@ class Storage
         ]) . PHP_EOL;
 
         file_put_contents($file, $line, FILE_APPEND | LOCK_EX);
+    }
+
+    /**
+     * A name no earlier backup has, so two rotations inside one second cannot
+     * overwrite each other and silently lose a whole log file.
+     */
+    private function uniqueBackupName(string $file): string
+    {
+        $base = $file . '.' . date('Ymd_His');
+        $name = $base . '.bak';
+
+        for ($i = 1; file_exists($name); $i++) {
+            $name = $base . '_' . $i . '.bak';
+        }
+
+        return $name;
+    }
+
+    /**
+     * Keeps the newest $maxFiles rotated logs and deletes the rest. Losing the
+     * oldest history is the right trade: a log that is allowed to fill the disk
+     * stops being a record of an attack and becomes part of it.
+     */
+    private function pruneBackups(int $maxFiles): void
+    {
+        if ($maxFiles <= 0) {
+            return;
+        }
+
+        $backups = glob($this->dir(self::DIR_LOGS) . '/*.bak') ?: [];
+
+        if (count($backups) <= $maxFiles) {
+            return;
+        }
+
+        usort($backups, fn(string $a, string $b): int => (@filemtime($b) <=> @filemtime($a)) ?: strcmp($b, $a));
+
+        foreach (array_slice($backups, $maxFiles) as $old) {
+            @unlink($old);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Log volume control
+    // -------------------------------------------------------------------------
+
+    /**
+     * Allows at most $limit lines per $window seconds for one $key — an IP and
+     * a violation type. One address hammering the site writes a handful of
+     * lines, not one per request, and cannot push everyone else's history out.
+     *
+     * Counters live in a small fixed set of bucket files rather than one file
+     * per key, so a flood from many addresses cannot create files of its own.
+     *
+     * @return int|null null = suppress this line; otherwise the number of lines
+     *                  that were suppressed in the previous window, so the next
+     *                  line written can say so
+     */
+    public function throttleLog(string $key, int $limit, int $window, ?int $now = null): ?int
+    {
+        $now    = $now ?? time();
+        $digest = substr(sha1($key), 0, 12);
+        $dir    = $this->dir(self::DIR_LOGS) . '/.throttle';
+
+        if (!is_dir($dir) && !@mkdir($dir, 0755, true) && !is_dir($dir)) {
+            return 0; // never lose a line because the counters cannot be kept
+        }
+
+        $handle = @fopen($dir . '/' . (hexdec(substr($digest, 0, 2)) % self::THROTTLE_BUCKETS) . '.json', 'c+');
+
+        if ($handle === false) {
+            return 0;
+        }
+
+        try {
+            flock($handle, LOCK_EX);
+
+            $contents = stream_get_contents($handle);
+            $data     = is_string($contents) ? json_decode($contents, true) : null;
+            $data     = is_array($data) ? $data : [];
+
+            // Drop the windows that have ended, except this key's: its count
+            // is what tells us how many lines were suppressed.
+            foreach ($data as $k => $entry) {
+                if ($k !== $digest && (!is_array($entry) || ($now - (int) ($entry[0] ?? 0)) >= $window)) {
+                    unset($data[$k]);
+                }
+            }
+
+            $entry   = $data[$digest] ?? null;
+            $carried = 0;
+
+            if (!is_array($entry) || ($now - (int) $entry[0]) >= $window) {
+                $carried        = is_array($entry) ? max(0, (int) $entry[1] - $limit) : 0;
+                $data[$digest]  = [$now, 1];
+                $allowed        = true;
+            } else {
+                $data[$digest][1] = (int) $entry[1] + 1;
+                $allowed          = $data[$digest][1] <= $limit;
+            }
+
+            rewind($handle);
+            ftruncate($handle, 0);
+            fwrite($handle, json_encode($data));
+            fflush($handle);
+
+            return $allowed ? $carried : null;
+        } finally {
+            flock($handle, LOCK_UN);
+            fclose($handle);
+        }
+    }
+
+    /**
+     * A ceiling on log lines per minute across every address — what is left
+     * when the per-key limit is not enough, as when thousands of addresses
+     * each write a few lines.
+     *
+     * @return int|null null = drop this line; otherwise the number dropped in
+     *                  the previous minute
+     */
+    public function budgetLog(int $perMinute, ?int $now = null): ?int
+    {
+        $minute = intdiv($now ?? time(), 60);
+        $handle = @fopen($this->dir(self::DIR_LOGS) . '/.budget', 'c+');
+
+        if ($handle === false) {
+            return 0;
+        }
+
+        try {
+            flock($handle, LOCK_EX);
+
+            $contents = stream_get_contents($handle);
+            $data     = is_string($contents) ? json_decode($contents, true) : null;
+            $stored   = is_array($data) && count($data) === 2 ? array_map('intval', array_values($data)) : [0, 0];
+
+            $carried = 0;
+
+            if ($stored[0] !== $minute) {
+                $carried = max(0, $stored[1] - $perMinute);
+                $stored  = [$minute, 1];
+            } else {
+                $stored[1]++;
+            }
+
+            rewind($handle);
+            ftruncate($handle, 0);
+            fwrite($handle, json_encode($stored));
+            fflush($handle);
+
+            return $stored[1] <= $perMinute ? $carried : null;
+        } finally {
+            flock($handle, LOCK_UN);
+            fclose($handle);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Counter housekeeping
+    // -------------------------------------------------------------------------
+
+    /**
+     * Deletes rate-limit and violation files that no longer count for anything.
+     *
+     * Both hold only timestamps, and a timestamp older than its window is
+     * ignored, so a file untouched for longer than the window is the same as
+     * no file. They are created one per address and were never removed: a site
+     * that is scanned for a year keeps a file for every address that ever
+     * asked, each taking a disk block and an inode.
+     *
+     * @param int $maxDeletes Stops after this many, so one request never pays
+     *                        for a backlog of millions
+     * @return bool true when nothing expired is left
+     */
+    public function cleanupCounters(int $rateWindow, int $violationWindow, int $maxDeletes = 5000): bool
+    {
+        $now     = time();
+        $deleted = 0;
+
+        foreach ([[self::DIR_RATE, $rateWindow], [self::DIR_VIOLATIONS, $violationWindow]] as [$sub, $window]) {
+            $dir = $this->dir($sub);
+
+            if (!is_dir($dir)) {
+                continue;
+            }
+
+            foreach (new \DirectoryIterator($dir) as $file) {
+                if (!$file->isFile() || $file->getExtension() !== 'json') {
+                    continue;
+                }
+
+                if (($now - $file->getMTime()) <= $window) {
+                    continue;
+                }
+
+                if ($deleted >= $maxDeletes) {
+                    return false;
+                }
+
+                if (@unlink($file->getPathname())) {
+                    $deleted++;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * True at most once per $interval seconds; the marker is touched before
+     * the caller does the work, so a burst of requests does not all run it.
+     */
+    public function dueForHousekeeping(int $interval): bool
+    {
+        $marker = $this->basePath . '/.housekeeping_at';
+        $last   = @filemtime($marker);
+
+        if ($last !== false && (time() - $last) < $interval) {
+            return false;
+        }
+
+        @touch($marker);
+
+        return true;
+    }
+
+    /**
+     * Makes the next dueForHousekeeping() true, for a pass that stopped early.
+     */
+    public function housekeepingUnfinished(): void
+    {
+        @unlink($this->basePath . '/.housekeeping_at');
     }
 
     public function readLogs(int $limit = 100, int $offset = 0): array

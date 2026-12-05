@@ -142,10 +142,21 @@ $firewall = XZeroProtect::init([
 
     // --- Log settings ---
     'log' => [
-        'enabled'       => true,
-        'max_file_size' => 10,   // MB — auto-rotated when exceeded
-        'keep_days'     => 30,
-        'auto_cleanup'  => true, // sweep expired .bak files on real traffic, no cron needed
+        'enabled'        => true,
+        'max_file_size'  => 10,   // MB — auto-rotated when exceeded
+        'max_files'      => 5,    // rotated files kept, oldest deleted first (0 = keep all)
+        'keep_days'      => 30,
+        'auto_cleanup'   => true, // sweep expired .bak files on real traffic, no cron needed
+        'per_ip_limit'   => 10,   // lines per IP and violation type per per_ip_window (0 = no limit)
+        'per_ip_window'  => 60,   // seconds
+        'max_per_minute' => 600,  // lines per minute across all addresses (0 = no limit)
+    ],
+
+    // --- Housekeeping: sweep expired per-address counter files ---
+    'housekeeping' => [
+        'enabled'     => true,
+        'interval'    => 3600,   // seconds between sweeps
+        'max_deletes' => 5000,   // files removed per sweep
     ],
 
 ]);
@@ -640,6 +651,24 @@ older than `keep_days`. This runs on its own — no system cron needed:
 gated to at most once a day, so it adds no meaningful cost to the
 (already rare) attack-logging path. Set it to `false` only if you already
 run your own cleanup (cron, logrotate, ...).
+
+### Log volume
+
+An attack can write a log line per request, and on a small host that fills the disk long before anyone reads the log — the log becomes part of the attack. So its volume is bounded, and when a limit bites it is the surplus or the oldest that is given up, never the server's room to run. **Blocking is not affected:** every request is still blocked and still counts toward a ban; only what is written down is limited.
+
+| Limit | Default | What it does |
+|-------|---------|--------------|
+| `per_ip_limit` / `per_ip_window` | 10 lines / 60 s | One address writes at most this many lines **per violation type**. The next line it is allowed carries `[+N similar lines left out]`, so the count is not lost. |
+| `max_per_minute` | 600 | Lines per minute across all addresses — what is left when thousands of addresses each write a few. A line from an address already over its own limit does not use any of it. |
+| `max_files` | 5 | Rotated `.bak` files kept; the oldest are deleted first. |
+
+With the defaults the log directory cannot exceed `(max_files + 1) × max_file_size` = **60 MB**, whatever the attack. Replaying a real 5,201-line attack log from 419 addresses wrote 773 lines (169 KB instead of 1 MB) with the per-address limit alone, and at most 600 with the default minute budget. A limit of `0` turns that limit off.
+
+Rotated files are named so that two rotations inside one second cannot overwrite each other.
+
+#### Counter files
+
+The rate limiter and the violation counter keep one small file per address. Once their window has passed they count for nothing, but nothing used to remove them: a site scanned for long enough ended up with a file — a disk block and an inode — for every address that ever asked. Expired ones are now swept on real traffic, at most once per `housekeeping.interval`, `max_deletes` files at a time so no request pays for a backlog. A file past its window is indistinguishable from no file, so sweeping changes nothing a request can see. Set `housekeeping.enabled` to `false` if you clean the storage directory yourself.
 
 ### Accessing the firewall from outside bootstrap
 
