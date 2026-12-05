@@ -32,6 +32,27 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | nginx Blocking
+    |--------------------------------------------------------------------------
+    | nginx has no .htaccess. With this on, permanently banned IPs are written
+    | to a file of `deny` directives that you include once from your nginx
+    | config, so nginx refuses them before PHP runs:
+    |
+    |     include /path/to/nginx-deny.conf;
+    |
+    | nginx only reads it on start or reload. nginx_on_change is called after
+    | the file actually changed — use it to trigger that reload; the package
+    | never runs a command itself.
+    |
+    | nginx_deny_path : null = nginx-deny.conf inside storage_path
+    | nginx_on_change : null, or function (array $ips): void
+    */
+    'nginx_blocking'  => false,
+    'nginx_deny_path' => null,
+    'nginx_on_change' => null,
+
+    /*
+    |--------------------------------------------------------------------------
     | Auto-Ban Settings
     |--------------------------------------------------------------------------
     | violations_threshold : violations within violation_window before a ban

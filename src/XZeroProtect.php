@@ -26,6 +26,7 @@ class XZeroProtect
     public RuleEngine      $rules;
     public Logger          $logger;
     public ?ApacheBlocker  $apache = null;
+    public ?NginxBlocker   $nginx  = null;
     public CrawlerVerifier $crawlers;
     public VisitFilter     $visits;
     public BotDetector     $bots;
@@ -100,6 +101,21 @@ class XZeroProtect
         if (!empty($config['apache_blocking'])) {
             $htPath       = $config['htaccess_path'] ?? $this->defaultHtaccessPath();
             $this->apache = new ApacheBlocker($htPath);
+            $this->ip->addBlocker($this->apache);
+        }
+
+        // nginx blocker
+        if (!empty($config['nginx_blocking'])) {
+            $denyPath    = $config['nginx_deny_path'] ?? $storagePath . '/nginx-deny.conf';
+            $onChange    = $config['nginx_on_change'] ?? null;
+            $this->nginx = new NginxBlocker($denyPath, is_callable($onChange) ? $onChange : null);
+            $this->ip->addBlocker($this->nginx);
+
+            // nginx refuses to start or reload when an include points at a
+            // file that is not there, so it has to exist before the first ban.
+            if (!is_file($denyPath)) {
+                $this->ip->syncBlockers();
+            }
         }
     }
 
@@ -447,14 +463,10 @@ class XZeroProtect
 
                 $finalDuration = ($banCount >= $permAfter - 1) ? 0 : $duration;
 
-                $this->storage->ban($request->ip, $type . ': ' . $reason, $finalDuration);
+                // IPManager also brings the .htaccess and nginx files up to
+                // date when this makes a ban permanent.
+                $this->ip->ban($request->ip, $type . ': ' . $reason, $finalDuration);
                 $this->storage->resetViolations($request->ip);
-
-                // Sync to .htaccess if apache blocking is on and ban is permanent
-                if ($this->apache !== null && $finalDuration === 0) {
-                    $allBans = array_keys($this->ip->getAllBans());
-                    $this->apache->sync($allBans);
-                }
 
                 $this->block($request, $type, 'Auto-banned after ' . $violations . ' violations');
             }

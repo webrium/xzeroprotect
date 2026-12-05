@@ -8,7 +8,7 @@ namespace Webrium\XZeroProtect;
  * Writes/removes banned IPs in .htaccess so Apache blocks them
  * before PHP is even invoked.
  */
-class ApacheBlocker
+class ApacheBlocker implements BlockerInterface
 {
     private const MARKER_START = '# xZeroProtect:start';
     private const MARKER_END   = '# xZeroProtect:end';
@@ -23,10 +23,11 @@ class ApacheBlocker
     /**
      * Sync all active bans from Storage into .htaccess.
      */
-    public function sync(array $bannedIps): void
+    public function sync(array $bannedIps): bool
     {
         $block = $this->buildBlock($bannedIps);
-        $this->writeBlock($block);
+
+        return $this->writeBlock($block);
     }
 
     /**
@@ -104,7 +105,7 @@ class ApacheBlocker
         return $ips;
     }
 
-    private function writeBlock(string $newBlock): void
+    private function writeBlock(string $newBlock): bool
     {
         $existing = file_exists($this->htaccessPath)
             ? file_get_contents($this->htaccessPath)
@@ -116,6 +117,6 @@ class ApacheBlocker
 
         $final = rtrim($cleaned ?? '') . PHP_EOL . PHP_EOL . $newBlock;
 
-        file_put_contents($this->htaccessPath, $final, LOCK_EX);
+        return @file_put_contents($this->htaccessPath, $final, LOCK_EX) !== false;
     }
 }
