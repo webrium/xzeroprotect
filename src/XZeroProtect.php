@@ -233,7 +233,18 @@ class XZeroProtect
             $exemptFields = $this->patterns->getExemptFields();
             $sources      = (array) ($this->config['payload_scan']['sources'] ?? ['get', 'post', 'cookies', 'raw']);
             $input        = $request->rawInput($exemptFields, $sources);
-            $label        = $this->patterns->detectPayload($input);
+            $maxBytes     = (int) ($this->config['payload_scan']['max_bytes'] ?? 0);
+            $scanned      = PatternDetector::limitInput($input, $maxBytes);
+
+            if ($scanned !== $input) {
+                $this->logger->log(
+                    'payload_truncated',
+                    $request,
+                    'Input of ' . strlen($input) . ' bytes scanned partially (max_bytes ' . $maxBytes . ')'
+                );
+            }
+
+            $label        = $this->patterns->detectPayload($scanned);
             if ($label !== null) {
                 $this->handleViolation($request, 'payload', 'Payload match: ' . $label);
             }
