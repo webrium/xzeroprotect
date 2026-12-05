@@ -202,20 +202,15 @@ class NginxBlockerTest extends TestCase
     }
 
     // =========================================================================
-    // One address at a time
+    // Reading it back and emptying it
     // =========================================================================
 
-    public function test_block_and_unblock_a_single_address(): void
+    public function test_current_ips_reads_back_what_was_written(): void
     {
         $blocker = new NginxBlocker($this->file);
+        $blocker->sync(['203.0.113.7', '2001:db8::/32']);
 
-        $blocker->block('203.0.113.7');
-        $blocker->block('198.51.100.9');
-        $this->assertSame(['deny 198.51.100.9;', 'deny 203.0.113.7;'], $this->denies());
-
-        $blocker->unblock('203.0.113.7');
-        $this->assertSame(['deny 198.51.100.9;'], $this->denies());
-        $this->assertSame(['198.51.100.9' => true], $blocker->currentIps());
+        $this->assertSame(['2001:db8::/32' => true, '203.0.113.7' => true], $blocker->currentIps());
     }
 
     public function test_clear_empties_the_file_but_keeps_it(): void
@@ -229,13 +224,11 @@ class NginxBlockerTest extends TestCase
         $this->assertSame([], $blocker->currentIps());
     }
 
-    public function test_block_ignores_an_invalid_address(): void
+    public function test_there_is_no_way_to_add_one_address_behind_the_central_list(): void
     {
-        $blocker = new NginxBlocker($this->file);
-
-        $blocker->block('203.0.113.7; return 200');
-
-        $this->assertSame([], $this->denies());
+        // It would be gone at the next sync; bans go through IPManager.
+        $this->assertFalse(method_exists(NginxBlocker::class, 'block'));
+        $this->assertFalse(method_exists(NginxBlocker::class, 'unblock'));
     }
 
     // =========================================================================
