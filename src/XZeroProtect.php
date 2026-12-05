@@ -186,14 +186,23 @@ class XZeroProtect
 
         // 3. Suspicious path
         //
-        // Checks run from the most specific signal to the least. A request for
-        // /backup.sql or a SQL-injection payload is hostile on its own; being
-        // over the rate limit only means "a lot of requests", which a legitimate
-        // page load can also do. Every check ends in block() and exits, so the
-        // first one to fire is the only violation the request records. The rate
-        // limit therefore runs last: placed first, it swallowed every probe from
-        // a flooding scanner as a plain rate_limit violation (one per window)
-        // and auto_ban never saw the far stronger signal.
+        // Checks run from the most specific signal to the least, and from the
+        // cheapest to the most expensive. A request for /backup.sql is hostile
+        // on its own; being over the rate limit only means "a lot of requests",
+        // which a legitimate page load can also do. Every check ends in
+        // block() and exits, so the first one to fire is the only violation the
+        // request records. With the rate limit first, a scanner that flooded
+        // past it had every probe absorbed as one rate_limit violation per
+        // window, and auto_ban never saw the far stronger signal.
+        //
+        // Path and User-Agent are string comparisons on a few hundred bytes, so
+        // they run ahead of the rate limit. Payload scanning and custom rules
+        // run after it: their cost grows with the request body, and an address
+        // already past the limit is throttled for the price of a counter bump
+        // instead of a full scan of everything it sends. A payload attacker is
+        // not missed by this — the requests inside the limit are scanned and
+        // each one is a violation, so auto_ban's threshold is reached long
+        // before the limit is.
         if ($this->checkEnabled('blocked_path')) {
             if ($this->patterns->isSuspiciousPath($request->uri)) {
                 $this->handleViolation(
@@ -212,7 +221,14 @@ class XZeroProtect
             }
         }
 
-        // 5. Payload scanning
+        // 5. Rate limiting
+        if ($this->checkEnabled('rate_limit')) {
+            if ($this->rateLimit->isExceeded($request->ip)) {
+                $this->handleViolation($request, 'rate_limit', 'Rate limit exceeded');
+            }
+        }
+
+        // 6. Payload scanning
         if ($this->checkEnabled('payload')) {
             $exemptFields = $this->patterns->getExemptFields();
             $sources      = (array) ($this->config['payload_scan']['sources'] ?? ['get', 'post', 'cookies', 'raw']);
@@ -223,20 +239,13 @@ class XZeroProtect
             }
         }
 
-        // 6. Custom rules
+        // 7. Custom rules
         if ($this->checkEnabled('custom_rules')) {
             $result = $this->rules->evaluate($request);
             if ($result->isBlock()) {
                 $this->handleViolation($request, 'custom_rule', $result->reason);
             } elseif ($result->isLog()) {
                 $this->logger->log('custom_rule_log', $request, $result->reason);
-            }
-        }
-
-        // 7. Rate limiting — last, see the note on check 3
-        if ($this->checkEnabled('rate_limit')) {
-            if ($this->rateLimit->isExceeded($request->ip)) {
-                $this->handleViolation($request, 'rate_limit', 'Rate limit exceeded');
             }
         }
 
