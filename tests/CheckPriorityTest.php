@@ -6,15 +6,22 @@ use PHPUnit\Framework\TestCase;
 use Webrium\XZeroProtect\Tests\Support\ScenarioHarness;
 
 /**
- * The checks run from the most specific signal to the least, with the rate
- * limit last.
+ * The checks run from the most specific signal to the least, and from the
+ * cheapest to the most expensive: path, User-Agent, rate limit, payload,
+ * custom rules.
  *
  * Every check ends in block() and exits, so the first one to fire is the only
  * violation a request records. With the rate limit first, a scanner that
  * flooded past the limit had every probe counted as a plain rate_limit
  * violation — at most one per window — and its far stronger signal
- * (/backup.sql, a SQL-injection payload) never reached auto_ban. It took
- * ten minutes of sustained flooding to be banned instead of ten probes.
+ * (/backup.sql) never reached auto_ban. It took ten minutes of sustained
+ * flooding to be banned instead of ten probes.
+ *
+ * Payload scanning and custom rules cost in proportion to the request body,
+ * so they run after the rate limit: an address already past it is throttled
+ * for the price of a counter instead of a full scan of everything it sends.
+ * A payload attacker is still caught — the requests inside the limit are
+ * scanned, and each is a violation.
  *
  * These scenarios replay that traffic against the real firewall. The other
  * half of each is just as important: ordinary traffic that merely looks busy
@@ -66,14 +73,34 @@ class CheckPriorityTest extends TestCase
         $this->assertLessThanOrEqual(40, $banned, 'ten probes are enough — it must not take minutes of flooding');
     }
 
-    public function test_sql_injection_flood_is_banned_for_its_payload(): void
+    public function test_sql_injection_flood_is_banned_inside_the_rate_limit(): void
     {
-        $uris = array_fill(0, 30, '/search?id=1%20UNION%20SELECT%20password%20FROM%20users');
+        // The default limit is 60 a minute and the default threshold is 10, so
+        // a payload attacker is banned on its tenth request — well before the
+        // limit would throttle it.
+        $uris = array_fill(0, 15, '/search?id=1%20UNION%20SELECT%20password%20FROM%20users');
 
-        $this->assertNotNull(
-            $this->requestsUntilBanned('198.51.100.11', $uris, $this->limit(5)),
-            'a payload attacker already past the rate limit must still be banned for the payload'
-        );
+        $this->assertSame(10, $this->requestsUntilBanned('198.51.100.11', $uris, $this->limit(30)));
+    }
+
+    public function test_requests_past_the_limit_are_throttled_without_a_payload_scan(): void
+    {
+        $ip = '198.51.100.13';
+
+        for ($i = 0; $i < 3; $i++) {
+            $this->blocked($ip, '/page' . $i, $this->limit(3)); // use up the limit
+        }
+
+        for ($i = 0; $i < 5; $i++) {
+            $this->assertTrue(
+                $this->blocked($ip, '/search?id=1%20UNION%20SELECT%20password%20FROM%20users', $this->limit(3)),
+                'still blocked'
+            );
+        }
+
+        // Throttled, not scanned: one rate-limit violation for the window, and
+        // no payload violation per request.
+        $this->assertSame(1, $this->violations($ip));
     }
 
     public function test_probes_past_the_limit_are_recorded_as_probes(): void
