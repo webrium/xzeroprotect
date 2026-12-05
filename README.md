@@ -432,6 +432,42 @@ $firewall->ip->whitelist('10.0.0.0/8');
 $firewall->ip->whitelist('2001:db8::/32');
 ```
 
+Every way of banning goes through `$firewall->ip` — auto-ban included — and it is also what keeps the web server in step. Whenever the set of **permanent** bans changes, each registered blocker ([Apache](#apache-integration), [nginx](#nginx-integration), or your own) is handed the complete list and writes it to its own medium. You never sync by hand after `banPermanent()` or `unban()`.
+
+- **Permanent bans only reach a blocker.** A temporary ban expires on its own, and a file that is rewritten only when a ban changes cannot take its entry back out at that moment. Temporary bans are enforced by PHP, which also keeps the count that turns repeat offenders into permanent bans.
+- **Whitelisted addresses are never handed to a blocker.** A blocker acts before PHP does and would lock out an address the whitelist exists to protect.
+- **IPv6 has one spelling.** `2001:db8::1` and `2001:0DB8:0:0:0:0:0:1` are the same host and are treated as one ban, one rate counter and one whitelist entry.
+- **A failing blocker never breaks a ban** or the other blockers.
+
+To bring the blockers up to date by hand — after restoring the storage directory from a backup, say:
+
+```php
+$firewall->ip->syncBlockers();
+```
+
+<details>
+<summary>Writing your own blocker</summary>
+
+A blocker is anything that can hold a list of addresses somewhere outside PHP — an `ipset`, a cloud firewall's API, a reverse proxy's deny list. It implements one method and is handed the complete list every time, never a delta, so a missed call repairs itself on the next one:
+
+```php
+use Webrium\XZeroProtect\BlockerInterface;
+
+class IpsetBlocker implements BlockerInterface
+{
+    public function sync(array $ips): bool
+    {
+        // make the set hold exactly $ips; true if something was written
+    }
+}
+
+$firewall->ip->addBlocker(new IpsetBlocker());
+```
+
+Registering writes nothing — it happens on every request — so call `$firewall->ip->syncBlockers()` once to fill a new blocker.
+
+</details>
+
 ---
 
 ## Custom Rules
@@ -475,7 +511,7 @@ $firewall->rules->remove('no-php-extension');
 
 ## Apache Integration
 
-When `apache_blocking` is enabled, permanently banned IPs are written to `.htaccess`. Apache drops those connections before PHP starts — zero PHP overhead for known bad actors.
+When `apache_blocking` is enabled, permanently banned IPs are written to `.htaccess`, and kept in step with every permanent ban made or lifted (see [IP Management](#ip-management)). Apache drops those connections before PHP starts — zero PHP overhead for known bad actors. Temporary bans are not written: they expire on their own, which a static file cannot follow.
 
 ```php
 $firewall = XZeroProtect::init([
@@ -483,10 +519,10 @@ $firewall = XZeroProtect::init([
     'htaccess_path'   => __DIR__ . '/.htaccess',
 ]);
 
-// Sync all current permanent bans to .htaccess
-$firewall->apache->sync(array_keys($firewall->ip->getAllBans()));
+// Rewrite .htaccess from the current permanent bans (normally automatic)
+$firewall->ip->syncBlockers();
 
-// Block/unblock a single IP in .htaccess
+// Block/unblock a single IP in .htaccess only
 $firewall->apache->block('5.6.7.8');
 $firewall->apache->unblock('5.6.7.8');
 ```
@@ -542,14 +578,14 @@ Things that differ from Apache:
 
 - **nginx reads the file only on start or reload.** A new ban is enforced by nginx after the next reload; until then the request reaches PHP, where the ban is enforced as before. `nginx_on_change` is the hook for the reload. The package never runs a command itself — PHP normally does not run as a user allowed to reload nginx — so how you trigger it (a root-owned watcher, a `sudoers` rule for `nginx -s reload`, …) is up to you. The hook runs only when the set of bans really changed, so it is once per new permanent ban, not once per request.
 - **Only permanent bans are written.** The file is rewritten when a ban changes, not when one expires, so an entry for a temporary ban would outlive it. Temporary bans are enforced by PHP alone.
-- **Auto-ban updates the file by itself; manual changes do not.** After `$firewall->ip->banPermanent()` or `unban()`, call `$firewall->syncNginx()`.
-- **The file must exist for nginx to start,** so it is created even when no IP is banned.
+- **The file follows every permanent ban by itself** — auto-ban, `$firewall->ip->banPermanent()` and `unban()` alike.
+- **The file must exist for nginx to start,** so it is created on the first request even when no IP is banned. PHP has to be able to write its directory.
 - **Only valid IP addresses and CIDR ranges are written.** Each entry becomes a line of nginx configuration, so anything else is dropped rather than risk an injected directive. The file is replaced atomically, so a reload never reads half of it.
 
 ```php
-$firewall->nginx->block('5.6.7.8');     // add one address
+$firewall->nginx->block('5.6.7.8');     // add one address to the file only
 $firewall->nginx->unblock('5.6.7.8');   // remove one
-$firewall->syncNginx();                  // rewrite from the current permanent bans
+$firewall->ip->syncBlockers();           // rewrite from the current permanent bans
 ```
 
 ---
@@ -944,6 +980,7 @@ xzeroprotect/
 │   ├── RuleEngine.php        Custom rule registration & execution
 │   ├── ApacheBlocker.php     .htaccess read/write
 │   ├── NginxBlocker.php      nginx deny-file read/write
+│   ├── BlockerInterface.php  What IPManager hands a blocker (.htaccess, nginx, your own)
 │   ├── CrawlerVerifier.php   Trusted crawler detection with cached double-DNS
 │   ├── BotDetector.php       Labels non-human visitors for the tracker
 │   ├── Logger.php            Attack logging with rotation
