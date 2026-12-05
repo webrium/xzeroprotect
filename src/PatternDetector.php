@@ -230,6 +230,40 @@ class PatternDetector
     // Payload detection
     // -------------------------------------------------------------------------
 
+    /** Bytes of the end of an oversized input that are still scanned. */
+    public const PAYLOAD_TAIL_BYTES = 65536;
+
+    /**
+     * Bounds how much of an input the payload patterns have to read.
+     *
+     * Scanning costs about as much as the input is long — roughly 30 ms per
+     * megabyte — so an unbounded scan lets one large request cost far more
+     * than a small one. An input longer than $maxBytes is reduced to its first
+     * $maxBytes and its last PAYLOAD_TAIL_BYTES. The tail is there because the
+     * cheapest way past a capped scan is to pad the start of the body and put
+     * the payload after it; only the middle of an oversized input goes
+     * unread. The two pieces are joined with a newline, so no pattern can
+     * match across the seam.
+     *
+     * $maxBytes of 0 (or less) means no limit.
+     */
+    public static function limitInput(string $input, int $maxBytes): string
+    {
+        $length = strlen($input);
+
+        if ($maxBytes <= 0 || $length <= $maxBytes) {
+            return $input;
+        }
+
+        $tail = min(self::PAYLOAD_TAIL_BYTES, $maxBytes);
+
+        if ($length <= $maxBytes + $tail) {
+            return $input; // nothing left in the middle worth skipping
+        }
+
+        return substr($input, 0, $maxBytes) . "\n" . substr($input, -$tail);
+    }
+
     /**
      * Returns the label of the first matching payload pattern, or null if clean.
      */

@@ -99,10 +99,18 @@ return [
     | exempt_fields : field/parameter names to exclude from payload inspection
     |                 (e.g., ['content', 'body', 'description', 'message', 'code'])
     | sources       : sources to scan. Default: ['get', 'post', 'cookies', 'raw']
+    | max_bytes     : most input read per request, in bytes. Scanning costs
+    |                 about 30 ms per megabyte, so this bounds what one large
+    |                 request can cost. Longer input is scanned at its start
+    |                 and its last 64 KB (padding the start does not hide a
+    |                 payload at the end); only the middle goes unread.
+    |                 Default 1 MB, which matches nginx's default body limit.
+    |                 0 = no limit.
     */
     'payload_scan' => [
         'exempt_fields' => [],
         'sources'       => ['get', 'post', 'cookies', 'raw'],
+        'max_bytes'     => 1048576,
     ],
 
     /*

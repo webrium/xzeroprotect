@@ -184,24 +184,47 @@ class XZeroProtect
             $this->block($request, 'banned_ip', 'IP is banned');
         }
 
-        // 3. Rate limiting
-        if ($this->checkEnabled('rate_limit')) {
-            if ($this->rateLimit->isExceeded($request->ip)) {
-                $this->handleViolation($request, 'rate_limit', 'Rate limit exceeded');
-            }
-        }
-
-        // 4. Suspicious path
+        // 3. Suspicious path
+        //
+        // Checks run from the most specific signal to the least, and from the
+        // cheapest to the most expensive. A request for /backup.sql is hostile
+        // on its own; being over the rate limit only means "a lot of requests",
+        // which a legitimate page load can also do. Every check ends in
+        // block() and exits, so the first one to fire is the only violation the
+        // request records. With the rate limit first, a scanner that flooded
+        // past it had every probe absorbed as one rate_limit violation per
+        // window, and auto_ban never saw the far stronger signal.
+        //
+        // Path and User-Agent are string comparisons on a few hundred bytes, so
+        // they run ahead of the rate limit. Payload scanning and custom rules
+        // run after it: their cost grows with the request body, and an address
+        // already past the limit is throttled for the price of a counter bump
+        // instead of a full scan of everything it sends. A payload attacker is
+        // not missed by this — the requests inside the limit are scanned and
+        // each one is a violation, so auto_ban's threshold is reached long
+        // before the limit is.
         if ($this->checkEnabled('blocked_path')) {
             if ($this->patterns->isSuspiciousPath($request->uri)) {
-                $this->handleViolation($request, 'blocked_path', 'Suspicious URI: ' . $request->uri);
+                $this->handleViolation(
+                    $request,
+                    'blocked_path',
+                    'Suspicious URI: ' . $request->uri,
+                    strtolower(PatternDetector::normalize($request->path()))
+                );
             }
         }
 
-        // 5. User-Agent
+        // 4. User-Agent
         if ($this->checkEnabled('user_agent')) {
             if ($this->patterns->isSuspiciousAgent($request->userAgent)) {
                 $this->handleViolation($request, 'user_agent', 'Suspicious UA: ' . substr($request->userAgent, 0, 100));
+            }
+        }
+
+        // 5. Rate limiting
+        if ($this->checkEnabled('rate_limit')) {
+            if ($this->rateLimit->isExceeded($request->ip)) {
+                $this->handleViolation($request, 'rate_limit', 'Rate limit exceeded');
             }
         }
 
@@ -210,7 +233,18 @@ class XZeroProtect
             $exemptFields = $this->patterns->getExemptFields();
             $sources      = (array) ($this->config['payload_scan']['sources'] ?? ['get', 'post', 'cookies', 'raw']);
             $input        = $request->rawInput($exemptFields, $sources);
-            $label        = $this->patterns->detectPayload($input);
+            $maxBytes     = (int) ($this->config['payload_scan']['max_bytes'] ?? 0);
+            $scanned      = PatternDetector::limitInput($input, $maxBytes);
+
+            if ($scanned !== $input) {
+                $this->logger->log(
+                    'payload_truncated',
+                    $request,
+                    'Input of ' . strlen($input) . ' bytes scanned partially (max_bytes ' . $maxBytes . ')'
+                );
+            }
+
+            $label        = $this->patterns->detectPayload($scanned);
             if ($label !== null) {
                 $this->handleViolation($request, 'payload', 'Payload match: ' . $label);
             }
@@ -376,7 +410,12 @@ class XZeroProtect
         return (bool) ($this->checks[$key] ?? true);
     }
 
-    private function handleViolation(Request $request, string $type, string $reason): void
+    /**
+     * @param string|null $key Counts distinct things instead of repeats: a
+     *        violation with a key already on the client's record is blocked
+     *        but not counted again. See Storage::incrementViolation().
+     */
+    private function handleViolation(Request $request, string $type, string $reason, ?string $key = null): void
     {
         $this->logger->log($type, $request, $reason);
 
@@ -398,7 +437,7 @@ class XZeroProtect
             // every window, same as before.
             $cooldown = $type === 'rate_limit' ? $this->rateLimit->getWindow() : 0;
 
-            $violations = $this->storage->incrementViolation($request->ip, $decayWindow, $cooldown);
+            $violations = $this->storage->incrementViolation($request->ip, $decayWindow, $cooldown, $key);
             $threshold  = (int) ($this->autoBan['violations_threshold'] ?? 5);
 
             if ($violations >= $threshold) {

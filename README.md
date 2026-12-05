@@ -86,6 +86,11 @@ $firewall = XZeroProtect::init([
         'per_seconds'  => 60,   // window size in seconds
     ],
 
+    // --- Payload scanning ---
+    'payload_scan' => [
+        'max_bytes' => 1048576,  // most input read per request (0 = no cap)
+    ],
+
     // --- Automatic banning ---
     'auto_ban' => [
         'enabled'              => true,
@@ -244,6 +249,17 @@ $firewall->patterns->removeAgent('curl'); // allow curl if your API clients use 
 
 Scans GET parameters, POST body, raw input, and cookies for attack signatures using compiled regular expressions. Input is percent-decoded until stable before matching, so double-encoded payloads are seen in their decoded form.
 
+**Scan size cap.** Scanning costs about as much as the input is long — roughly 30 ms per megabyte — so one very large request would otherwise cost far more than a small one. Input longer than `payload_scan.max_bytes` (default **1 MB**, matching nginx's default body limit) is read at its start and its last 64 KB; only the middle goes unread. The end is kept on purpose: padding the start of a body is the obvious way past a capped scan. A request that was read partially is written to the log as `payload_truncated`, so you can see how often it happens. The cap never blocks anything by itself — a large, clean body passes.
+
+```php
+'payload_scan' => [
+    'max_bytes' => 2 * 1024 * 1024,  // read more per request
+    // 'max_bytes' => 0,             // no cap — scan everything
+],
+```
+
+A payload placed in the unread middle of an input longer than the cap is not detected. Raise the cap, or set it to `0`, if your application accepts large bodies and you would rather pay for the scan.
+
 **Known limitation:** HTML-entity obfuscation inside an attribute (`<body background="javascript&colon;">`) is not detected. Decoding entities before matching would flag any prose that merely quotes HTML, which costs more than this bypass does — output escaping, not the firewall, is the defence against stored XSS.
 
 ```php
@@ -294,7 +310,13 @@ $firewall = XZeroProtect::init([
 
 Every request past the limit is still blocked — that part is unconditional. But a real page load can fire far more requests than the limit in one burst: a dashboard's async widgets, a flaky connection retrying, a few open tabs. A single such burst is not an attack, so it is recorded as **at most one** `auto_ban` violation per rate-limit window, no matter how many individual requests overflowed it. A client that keeps exceeding the limit across many separate windows — the thing `auto_ban` exists to catch — still racks up one violation per window and is banned once `violations_threshold` is reached.
 
+**Suspicious paths are counted once each.** Asking for ten *different* sensitive files (`/backup.sql`, `/db.sql`, `/.env`, …) is a sweep and reaches the threshold; asking for the *same* one ten times is a misconfigured client, a monitor or a stale bookmark, and does not. The repeat is still blocked every time — it just stops adding up to a ban. Paths are compared decoded, lower-cased and without the query string, so `/Backup.SQL?a=1` and `/backup.sql` are one path. A scanner that sticks to a handful of paths is therefore throttled by the rate limit rather than banned for them. Payload, User-Agent and rate-limit violations are counted as before.
+
 Violations also decay: only those within the rolling `violation_window` (default 1h) count toward the threshold, so an old, one-off blip does not sit on a client's record forever.
+
+**Check order.** A request is checked against the most specific, cheapest signal first: suspicious path, then User-Agent, then the rate limit, then payload, then your custom rules. Each check ends the request, so the first one to fire is the only violation it records. A scanner flooding past the limit therefore still earns a `blocked_path` violation for every probe, instead of having them all absorbed into one `rate_limit` violation per window — asking for `/backup.sql` is hostile at any rate, while being over the limit only says "a lot of requests", which a legitimate page load can also do.
+
+Payload scanning and custom rules cost in proportion to the request body, so they run after the rate limit: an address already past it is throttled for the price of a counter instead of a full scan of everything it sends. A payload attacker is not missed — the requests inside the limit are scanned, and each one is a violation, so the ban threshold is reached long before the limit is.
 
 ---
 
