@@ -32,6 +32,10 @@ class ApacheBlocker implements BlockerInterface
 
     /**
      * Add a single IP to .htaccess immediately.
+     *
+     * @deprecated 3.1.0 Writes to .htaccess only, so the next permanent ban or
+     *             unban — which rewrites the block from the central list — takes
+     *             the address back out. Use $firewall->ip->banPermanent().
      */
     public function block(string $ip): void
     {
@@ -42,6 +46,9 @@ class ApacheBlocker implements BlockerInterface
 
     /**
      * Remove a single IP from .htaccess.
+     *
+     * @deprecated 3.1.0 An address that is still banned comes back at the next
+     *             sync. Use $firewall->ip->unban().
      */
     public function unblock(string $ip): void
     {
