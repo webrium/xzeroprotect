@@ -31,14 +31,31 @@ trait ScenarioHarness
 
     /**
      * @param array<string,mixed> $config
+     * @param array<string,mixed> $post   Form fields sent with the request
      * @return bool true when the firewall blocked the request
      */
-    protected function blocked(string $ip, string $uri, array $config = []): bool
+    protected function blocked(string $ip, string $uri, array $config = [], array $post = []): bool
     {
         $cmd = [PHP_BINARY, __DIR__ . '/fire.php', $this->scenarioDir, $ip, $uri, json_encode($config)];
-        $out = shell_exec(implode(' ', array_map('escapeshellarg', $cmd)));
 
-        return $out === null || !str_contains($out, 'PASS');
+        if ($post !== []) {
+            $cmd[] = json_encode($post);
+        }
+
+        // An argument array runs without a shell, so quoting is not the
+        // platform's problem.
+        $process = proc_open($cmd, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+
+        if (!is_resource($process)) {
+            return true;
+        }
+
+        $out = (string) stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        proc_close($process);
+
+        return !str_contains($out, 'PASS');
     }
 
     protected function isBanned(string $ip): bool
