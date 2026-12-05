@@ -296,6 +296,8 @@ Every request past the limit is still blocked — that part is unconditional. Bu
 
 Violations also decay: only those within the rolling `violation_window` (default 1h) count toward the threshold, so an old, one-off blip does not sit on a client's record forever.
 
+**The rate limit runs last.** A request is checked against the most specific signal first — suspicious path, User-Agent, payload, your custom rules — and against the rate limit only if none of those fired. Each check ends the request, so the first one to fire is the only violation it records. A scanner flooding past the limit therefore still earns a `blocked_path` or `payload` violation for every probe, instead of having them all absorbed into one `rate_limit` violation per window. Being over the limit alone only says "a lot of requests", which a legitimate page load can also do; asking for `/backup.sql` is hostile at any rate.
+
 ---
 
 ## Crawler Detection
