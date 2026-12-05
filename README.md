@@ -29,13 +29,14 @@ No database. No external services. No compromises.
 
 ## Why xZeroProtect?
 
-Every day, bots crawl your application looking for exposed `.env` files, WordPress admin panels, SQL injection vectors, and known CVEs — even if you're not running WordPress. xZeroProtect stops them at the PHP layer with zero external dependencies, no database connection, and a clean API you can tune in minutes.
+Every day, bots crawl your application looking for exposed `.env` files, WordPress admin panels, SQL injection vectors, and known CVEs — even if you're not running WordPress. xZeroProtect stops them at the PHP layer — and, once an address is banned for good, at the web server — with zero external dependencies, no database connection, and a clean API you can tune in minutes.
 
 - **File-based** — everything stored on disk; no MySQL, Redis, or memcached required
 - **Zero dependencies** — pure PHP 8.0+, nothing else
 - **Composable** — enable, disable, or extend every detection module independently
 - **Learning mode** — log threats without blocking, perfect for tuning before going live
-- **Apache-aware** — optionally write permanent bans into `.htaccess` so Apache rejects them before PHP even starts
+- **Web-server aware** — permanent bans are written for Apache (`.htaccess`) or nginx (a `deny` file), which then refuse those addresses before PHP starts
+- **Bounded footprint** — log volume and per-address files are capped, so an attack cannot fill a small host's disk
 
 ---
 
@@ -62,7 +63,14 @@ XZeroProtect::init()->run();
 
 That's it. Default rules are active immediately.
 
-> **Note:** `init()` stores the instance internally. You can retrieve it from anywhere in your application using `XZeroProtect::getInstance()` — no need to pass `$firewall` around.
+`init()` also keeps the instance, so any controller, admin panel or CLI script can reach it without passing `$firewall` around:
+
+```php
+$firewall = XZeroProtect::getInstance();   // RuntimeException if init() has not run
+
+$firewall->logger->recent(limit: 100);
+$firewall->ip->banPermanent('1.2.3.4');
+```
 
 ---
 
@@ -100,11 +108,9 @@ $firewall = XZeroProtect::init([
         'permanent_after_bans' => 3,      // escalate to permanent after N bans
     ],
 
-    // --- Apache integration ---
+    // --- Web-server blocking of permanent bans (see Apache / nginx Integration) ---
     'apache_blocking' => false,
-    'htaccess_path'   => __DIR__ . '/.htaccess',
-
-    // --- nginx integration (see "nginx Integration") ---
+    'htaccess_path'   => null,   // null = DOCUMENT_ROOT/.htaccess
     'nginx_blocking'  => false,
     'nginx_deny_path' => null,   // null = nginx-deny.conf inside storage_path
     'nginx_on_change' => null,   // function (array $ips): void — trigger a reload
@@ -181,7 +187,7 @@ $firewall->run();
 
 ### Path Detection
 
-Blocks requests targeting sensitive or non-existent paths. Because a modern routed PHP app has no `.php` files in the URL, you can add that pattern to immediately reject the flood of `index.php?id=` scanner probes.
+Blocks requests for the paths scanners look for: admin panels, configuration and backup files, database tools, web shells.
 
 Patterns are matched against path segments:
 
@@ -211,7 +217,7 @@ $firewall->patterns->removePath('xmlrpc');
 
 | Category | Patterns |
 |----------|----------|
-| CMS panels | `wp-admin`, `wp-login`, `wp-config`, `xmlrpc`, `administrator`, `typo3` |
+| CMS panels | `wp-admin`, `wp-login`, `wp-config`, `xmlrpc`, `typo3` |
 | Config exposure | `.env`, `.git`, `.svn`, `.htaccess`, `.htpasswd`, `web.config` |
 | DB tools | `phpmyadmin`, `pma`, `adminer`, `dbadmin` |
 | Dangerous files | `.sql`, `.bak`, `.backup`, `.old`, `dump.sql` |
@@ -221,7 +227,7 @@ $firewall->patterns->removePath('xmlrpc');
 | Info disclosure | `phpinfo`, `server-status`, `server-info` |
 | Install artifacts | `setup.php`, `install.php`, `readme.html` |
 
-> **Note:** `.php` is **not** blocked by default to avoid false positives on applications that serve raw PHP files. Add it explicitly if your app uses modern routing: `$firewall->patterns->addPath('.php')`
+> **Note:** `.php` is **not** blocked by default, because many applications still serve PHP files directly. If yours routes everything through one front controller, adding it rejects the flood of `index.php?id=` probes at once: `$firewall->patterns->addPath('.php')`
 
 </details>
 
@@ -324,15 +330,21 @@ $firewall = XZeroProtect::init([
 ]);
 ```
 
-Every request past the limit is still blocked — that part is unconditional. But a real page load can fire far more requests than the limit in one burst: a dashboard's async widgets, a flaky connection retrying, a few open tabs. A single such burst is not an attack, so it is recorded as **at most one** `auto_ban` violation per rate-limit window, no matter how many individual requests overflowed it. A client that keeps exceeding the limit across many separate windows — the thing `auto_ban` exists to catch — still racks up one violation per window and is banned once `violations_threshold` is reached.
+Every request past the limit is blocked. A real page load can still overflow it in one burst — a dashboard's async widgets, a flaky connection retrying, a few open tabs — so a burst counts as **at most one** auto-ban violation per window, however many requests overflowed. A client that keeps exceeding the limit window after window still earns one violation per window.
 
-**Suspicious paths are counted once each.** Asking for ten *different* sensitive files (`/backup.sql`, `/db.sql`, `/.env`, …) is a sweep and reaches the threshold; asking for the *same* one ten times is a misconfigured client, a monitor or a stale bookmark, and does not. The repeat is still blocked every time — it just stops adding up to a ban. Paths are compared decoded, lower-cased and without the query string, so `/Backup.SQL?a=1` and `/backup.sql` are one path. A scanner that sticks to a handful of paths is therefore throttled by the rate limit rather than banned for them. Payload, User-Agent and rate-limit violations are counted as before.
+### Auto-ban
 
-Violations also decay: only those within the rolling `violation_window` (default 1h) count toward the threshold, so an old, one-off blip does not sit on a client's record forever.
+Every request a check blocks is a **violation**. An address that collects `violations_threshold` (10) violations within `violation_window` (1 h) is banned for `ban_duration` (24 h); the `permanent_after_bans`-th (3rd) ban is permanent. Violations decay out of the window, so an old one-off does not sit on a client's record forever.
 
-**Check order.** A request is checked against the most specific, cheapest signal first: suspicious path, then User-Agent, then the rate limit, then payload, then your custom rules. Each check ends the request, so the first one to fire is the only violation it records. A scanner flooding past the limit therefore still earns a `blocked_path` violation for every probe, instead of having them all absorbed into one `rate_limit` violation per window — asking for `/backup.sql` is hostile at any rate, while being over the limit only says "a lot of requests", which a legitimate page load can also do.
+What counts, and how often:
 
-Payload scanning and custom rules cost in proportion to the request body, so they run after the rate limit: an address already past it is throttled for the price of a counter instead of a full scan of everything it sends. A payload attacker is not missed — the requests inside the limit are scanned, and each one is a violation, so the ban threshold is reached long before the limit is.
+| Violation | Counted |
+|-----------|---------|
+| Suspicious path | Once **per distinct path**. Ten different sensitive files are a sweep; the same one ten times is a misconfigured client or a stale bookmark. A repeat is still blocked, it just stops adding up. Paths are compared decoded, lower-cased and without the query string. |
+| Payload, User-Agent, custom rule | Every time |
+| Rate limit | At most once per rate-limit window |
+
+**Check order.** Checks run from the most specific and cheapest signal to the least: path, User-Agent, rate limit, payload, custom rules. The first to fire ends the request, so it is the only violation recorded. A scanner flooding past the limit therefore still earns a violation for every distinct probe — asking for `/backup.sql` is hostile at any rate — instead of having them all absorbed into one rate-limit violation per window. Payload scanning and custom rules cost in proportion to the request, so they come after the rate limit: an address already past it is throttled for the price of a counter, not a full scan. A payload attacker is not missed — the requests inside the limit are scanned, and the threshold is reached long before the limit is.
 
 ---
 
@@ -465,7 +477,7 @@ $firewall->ip->whitelist('10.0.0.0/8');
 $firewall->ip->whitelist('2001:db8::/32');
 ```
 
-Every way of banning goes through `$firewall->ip` — auto-ban included — and it is also what keeps the web server in step. Whenever the set of **permanent** bans changes, each registered blocker ([Apache](#apache-integration), [nginx](#nginx-integration), or your own) is handed the complete list and writes it to its own medium. You never sync by hand after `banPermanent()` or `unban()`.
+Every way of banning goes through `$firewall->ip` — auto-ban included — and it is also what keeps the web server in step. Whenever the set of **permanent** bans changes, each enabled blocker ([Apache](#apache-integration), [nginx](#nginx-integration), or your own) is handed the complete list and writes it to its own medium. **`banPermanent()` is how you block an address at the web server**; which one is decided by your configuration, and you never sync by hand after `banPermanent()` or `unban()`.
 
 - **Permanent bans only reach a blocker.** A temporary ban expires on its own, and a file that is rewritten only when a ban changes cannot take its entry back out at that moment. Temporary bans are enforced by PHP, which also keeps the count that turns repeat offenders into permanent bans.
 - **Whitelisted addresses are never handed to a blocker.** A blocker acts before PHP does and would lock out an address the whitelist exists to protect.
@@ -552,13 +564,13 @@ $firewall = XZeroProtect::init([
     'htaccess_path'   => __DIR__ . '/.htaccess',
 ]);
 
-// Rewrite .htaccess from the current permanent bans (normally automatic)
-$firewall->ip->syncBlockers();
-
-// Block/unblock a single IP in .htaccess only
-$firewall->apache->block('5.6.7.8');
-$firewall->apache->unblock('5.6.7.8');
+$firewall->ip->banPermanent('5.6.7.8');   // written to .htaccess
+$firewall->ip->unban('5.6.7.8');          // taken out again
 ```
+
+`Require` in `.htaccess` needs `AllowOverride AuthConfig` (or `All`) for that directory. Apache reads the file on every request, so a ban applies at once.
+
+> `$firewall->apache->block()` and `unblock()` are **deprecated**: they write to `.htaccess` only, and the next ban or unban — which rewrites the block from the central list — undoes them. Use `$firewall->ip->banPermanent()` and `unban()`.
 
 Generated `.htaccess` block:
 
@@ -582,7 +594,7 @@ nginx has no `.htaccess`, so there is nothing to write into per request. With `n
 ```php
 $firewall = XZeroProtect::init([
     'nginx_blocking'  => true,
-    'nginx_deny_path' => '/etc/nginx/xzeroprotect-deny.conf',  // PHP must be able to write here
+    'nginx_deny_path' => '/etc/nginx/xzeroprotect/deny.conf',  // PHP must be able to write this directory
     'nginx_on_change' => function (array $ips): void {
         // Called after the file actually changed. Trigger a reload here.
     },
@@ -591,7 +603,7 @@ $firewall = XZeroProtect::init([
 
 ```nginx
 server {
-    include /etc/nginx/xzeroprotect-deny.conf;
+    include /etc/nginx/xzeroprotect/*.conf;
     # ...
 }
 ```
@@ -607,50 +619,29 @@ deny 2001:db8::/32;
 # xZeroProtect:end
 ```
 
-Things that differ from Apache:
-
-- **nginx reads the file only on start or reload.** A new ban is enforced by nginx after the next reload; until then the request reaches PHP, where the ban is enforced as before. `nginx_on_change` is the hook for the reload. The package never runs a command itself — PHP normally does not run as a user allowed to reload nginx — so how you trigger it (a root-owned watcher, a `sudoers` rule for `nginx -s reload`, …) is up to you. The hook runs only when the set of bans really changed, so it is once per new permanent ban, not once per request.
-- **Only permanent bans are written.** The file is rewritten when a ban changes, not when one expires, so an entry for a temporary ban would outlive it. Temporary bans are enforced by PHP alone.
-- **The file follows every permanent ban by itself** — auto-ban, `$firewall->ip->banPermanent()` and `unban()` alike.
-- **The file must exist for nginx to start,** so it is created on the first request even when no IP is banned. PHP has to be able to write its directory.
-- **Only valid IP addresses and CIDR ranges are written.** Each entry becomes a line of nginx configuration, so anything else is dropped rather than risk an injected directive. The file is replaced atomically, so a reload never reads half of it.
-
-```php
-$firewall->nginx->block('5.6.7.8');     // add one address to the file only
-$firewall->nginx->unblock('5.6.7.8');   // remove one
-$firewall->ip->syncBlockers();           // rewrite from the current permanent bans
-```
+- **Include it with a wildcard, as above.** nginx refuses to start when an exact `include` path does not exist — and while nginx is down, no request can reach PHP to create the file. A wildcard that matches nothing is not an error. Give the file a directory of its own; the temporary file used to replace it atomically ends in `.tmp`, so the wildcard never sees a half-written one. (Prefer an exact path? `touch` the file once before adding the `include`.)
+- **nginx reads the file only on start or reload.** Until the next reload a new ban is enforced by PHP, as before. `nginx_on_change` runs only when the set of bans really changed — once per new permanent ban, not per request — and is where you trigger the reload. The package never runs a command itself, since PHP normally may not reload nginx; a root-owned watcher or a `sudoers` rule for `nginx -s reload` are the usual ways.
+- **PHP must be able to write the directory.** The file is created on the first request, even with no bans.
+- **Only valid IP addresses and CIDR ranges are written.** Each entry becomes a line of nginx configuration, so anything else is dropped rather than risk an injected directive.
 
 ---
 
 ## Logging
 
-```php
-// Read the most recent attack entries (newest first)
-$logs = $firewall->logger->recent(limit: 100);
+Blocked requests are written to `logs/attacks.log` inside `storage_path`, one plain-text line each:
 
-// Page further back without loading the whole file
-$logs = $firewall->logger->recent(limit: 100, offset: 100);
-
-// Total lines currently in the active log — for building pagination
-// without reading (or parsing) every line
-$total = $firewall->logger->total();
-
-// Force a cleanup of rotated backups older than keep_days right now
-$firewall->logger->cleanup();
+```
+2024-11-15 14:32:01 | ip=185.220.101.5 | type=payload | uri=/search?q=1+UNION+SELECT | reason=Payload match: sqli_union | ua=sqlmap/1.7
 ```
 
-`recent()` reads backward from the end of the log file in chunks (like
-`tail -n`), so cost scales with how far back a page reaches, not with total
-file size — reading the newest 100 lines out of a 10MB log doesn't load the
-10MB.
+```php
+$logs  = $firewall->logger->recent(limit: 100);              // newest first
+$logs  = $firewall->logger->recent(limit: 100, offset: 100); // page further back
+$total = $firewall->logger->total();                         // lines in the active file
+$firewall->logger->cleanup();                                // drop backups older than keep_days now
+```
 
-Rotated `.bak` backups (see `max_file_size` above) are swept once they're
-older than `keep_days`. This runs on its own — no system cron needed:
-`log.auto_cleanup` (default `true`) checks on real log-write traffic,
-gated to at most once a day, so it adds no meaningful cost to the
-(already rare) attack-logging path. Set it to `false` only if you already
-run your own cleanup (cron, logrotate, ...).
+`recent()` reads backward from the end of the file like `tail -n`, so reading the newest 100 lines of a 10 MB log does not load 10 MB. The log rotates at `max_file_size`, and rotated `.bak` files older than `keep_days` are swept on real traffic at most once a day — no cron needed (`log.auto_cleanup`).
 
 ### Log volume
 
@@ -666,41 +657,9 @@ With the defaults the log directory cannot exceed `(max_files + 1) × max_file_s
 
 Rotated files are named so that two rotations inside one second cannot overwrite each other.
 
-#### Counter files
+### Housekeeping
 
-The rate limiter and the violation counter keep one small file per address. Once their window has passed they count for nothing, but nothing used to remove them: a site scanned for long enough ended up with a file — a disk block and an inode — for every address that ever asked. Expired ones are now swept on real traffic, at most once per `housekeeping.interval`, `max_deletes` files at a time so no request pays for a backlog. A file past its window is indistinguishable from no file, so sweeping changes nothing a request can see. Set `housekeeping.enabled` to `false` if you clean the storage directory yourself.
-
-### Accessing the firewall from outside bootstrap
-
-Because `init()` stores the instance as a singleton, you can retrieve it from any controller, admin panel, or CLI script without passing `$firewall` as a variable:
-
-```php
-use Webrium\XZeroProtect\XZeroProtect;
-
-// In bootstrap / index.php
-XZeroProtect::init()->run();
-
-// ---
-
-// In any other file (e.g. admin panel, dashboard controller)
-$firewall = XZeroProtect::getInstance();
-
-$logs    = $firewall->logger->recent(limit: 100);
-$bans    = $firewall->ip->getAllBans();
-$isBanned = $firewall->ip->isBanned('1.2.3.4');
-```
-
-If `getInstance()` is called before `init()`, it throws a clear `RuntimeException`:
-
-```
-xZeroProtect has not been initialized. Call XZeroProtect::init() first.
-```
-
-Log entries are plain-text, one per line:
-
-```
-2024-11-15 14:32:01 | ip=185.220.101.5 | type=sqli_union | uri=/search?q=1+UNION+SELECT | reason=Payload match: sqli_union | ua=sqlmap/1.7
-```
+The rate limiter and the violation counter keep one small file per address. Once its window has passed such a file counts for nothing, but left alone a site scanned for long enough would keep one — a disk block and an inode — for every address that ever asked. Expired ones are swept on real traffic, at most once per `housekeeping.interval` (1 h) and `max_deletes` (5,000) files at a time, so no request pays for a backlog. A file past its window is indistinguishable from no file, so sweeping changes nothing a request can see. Set `housekeeping.enabled` to `false` if you clean the storage directory yourself.
 
 ---
 
@@ -823,9 +782,10 @@ Accessible via `$visit->device`:
 ```php
 // Count only unique visitors per day
 $firewall->enableTracking(function (VisitInfo $visit) use ($pdo) {
-    $exists = $pdo->prepare("SELECT 1 FROM visits WHERE fingerprint = ? AND DATE(visited_at) = CURDATE()")
-                  ->execute([$visit->fingerprint]);
-    if (!$exists->fetchColumn()) {
+    $seen = $pdo->prepare("SELECT 1 FROM visits WHERE fingerprint = ? AND DATE(visited_at) = CURDATE()");
+    $seen->execute([$visit->fingerprint]);
+
+    if (!$seen->fetchColumn()) {
         // First visit of the day for this visitor
         $pdo->prepare("INSERT INTO visits ...")->execute($visit->toArray());
     }
@@ -1034,7 +994,7 @@ xzeroprotect/
 │   ├── BlockerInterface.php  What IPManager hands a blocker (.htaccess, nginx, your own)
 │   ├── CrawlerVerifier.php   Trusted crawler detection with cached double-DNS
 │   ├── BotDetector.php       Labels non-human visitors for the tracker
-│   ├── Logger.php            Attack logging with rotation
+│   ├── Logger.php            Attack logging with rotation and volume limits
 │   ├── VisitInfo.php         Verified visit data object (tracking)
 │   ├── VisitFilter.php       Decides which requests count as a page visit
 │   └── DeviceInfo.php        Browser, OS, and device type parser
@@ -1047,13 +1007,7 @@ xzeroprotect/
 │   ├── crawlers.php          Trusted crawler definitions (UA + rDNS config)
 │   ├── bots.php              Monitors, HTTP clients and other non-human User-Agents
 │   └── ignore_tracking.php   Requests never counted as a page visit
-└── tests/
-    ├── XZeroProtectTest.php     PHPUnit test suite
-    ├── VisitFilterTest.php      Visit-filtering test suite
-    ├── CrawlerCacheTest.php     Crawler DNS-cache test suite
-    ├── DeferredTrackingTest.php Response-status tracking test suite
-    ├── BotDetectionTest.php     Bot detection and include_bots test suite
-    └── AiCrawlerTest.php        AI assistant crawler recognition test suite
+└── tests/                  PHPUnit suites, one per feature
 ```
 
 ---
@@ -1074,6 +1028,7 @@ composer test
 
 - PHP **8.0** or higher
 - Write permission on the storage directory
+- For web-server blocking: write permission on the `.htaccess` file (Apache) or the deny file's directory (nginx)
 
 ---
 

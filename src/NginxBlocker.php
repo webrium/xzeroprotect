@@ -9,15 +9,19 @@ namespace Webrium\XZeroProtect;
  * nginx refuses them before PHP is even invoked.
  *
  * nginx has no per-directory override like .htaccess: it reads its
- * configuration at start and on reload. Include the file once —
+ * configuration at start and on reload. Include the file once, through a
+ * wildcard so nginx still starts before the file exists —
  *
- *     include /path/to/xzeroprotect-deny.conf;
+ *     include /path/to/xzeroprotect/*.conf;
  *
  * in an http, server or location block — and run a reload whenever it
  * changes. $onChange is the hook for that: it is called after the file was
  * actually rewritten, never when a sync produced the same content.
  *
  * The file is owned entirely by this class and is overwritten as a whole.
+ * There is no way to add or remove one address here: bans are made through
+ * IPManager, which hands every blocker the complete list. An address written
+ * here by hand would be gone at the next sync.
  */
 class NginxBlocker implements BlockerInterface
 {
@@ -69,25 +73,6 @@ class NginxBlocker implements BlockerInterface
         $this->notify($clean);
 
         return true;
-    }
-
-    /**
-     * Adds a single IP.
-     */
-    public function block(string $ip): bool
-    {
-        return $this->sync(array_merge(array_keys($this->currentIps()), [$ip]));
-    }
-
-    /**
-     * Removes a single IP.
-     */
-    public function unblock(string $ip): bool
-    {
-        $current = $this->currentIps();
-        unset($current[strtolower(trim($ip))]);
-
-        return $this->sync(array_keys($current));
     }
 
     /**
@@ -156,7 +141,7 @@ class NginxBlocker implements BlockerInterface
 
         [$address, $bits] = explode('/', $entry, 2);
 
-        if (filter_var($address, FILTER_VALIDATE_IP) === false || !ctype_digit($bits)) {
+        if (filter_var($address, FILTER_VALIDATE_IP) === false || !preg_match('/^\d{1,3}$/', $bits)) {
             return false;
         }
 
