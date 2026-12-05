@@ -184,28 +184,30 @@ class XZeroProtect
             $this->block($request, 'banned_ip', 'IP is banned');
         }
 
-        // 3. Rate limiting
-        if ($this->checkEnabled('rate_limit')) {
-            if ($this->rateLimit->isExceeded($request->ip)) {
-                $this->handleViolation($request, 'rate_limit', 'Rate limit exceeded');
-            }
-        }
-
-        // 4. Suspicious path
+        // 3. Suspicious path
+        //
+        // Checks run from the most specific signal to the least. A request for
+        // /backup.sql or a SQL-injection payload is hostile on its own; being
+        // over the rate limit only means "a lot of requests", which a legitimate
+        // page load can also do. Every check ends in block() and exits, so the
+        // first one to fire is the only violation the request records. The rate
+        // limit therefore runs last: placed first, it swallowed every probe from
+        // a flooding scanner as a plain rate_limit violation (one per window)
+        // and auto_ban never saw the far stronger signal.
         if ($this->checkEnabled('blocked_path')) {
             if ($this->patterns->isSuspiciousPath($request->uri)) {
                 $this->handleViolation($request, 'blocked_path', 'Suspicious URI: ' . $request->uri);
             }
         }
 
-        // 5. User-Agent
+        // 4. User-Agent
         if ($this->checkEnabled('user_agent')) {
             if ($this->patterns->isSuspiciousAgent($request->userAgent)) {
                 $this->handleViolation($request, 'user_agent', 'Suspicious UA: ' . substr($request->userAgent, 0, 100));
             }
         }
 
-        // 6. Payload scanning
+        // 5. Payload scanning
         if ($this->checkEnabled('payload')) {
             $exemptFields = $this->patterns->getExemptFields();
             $sources      = (array) ($this->config['payload_scan']['sources'] ?? ['get', 'post', 'cookies', 'raw']);
@@ -216,13 +218,20 @@ class XZeroProtect
             }
         }
 
-        // 7. Custom rules
+        // 6. Custom rules
         if ($this->checkEnabled('custom_rules')) {
             $result = $this->rules->evaluate($request);
             if ($result->isBlock()) {
                 $this->handleViolation($request, 'custom_rule', $result->reason);
             } elseif ($result->isLog()) {
                 $this->logger->log('custom_rule_log', $request, $result->reason);
+            }
+        }
+
+        // 7. Rate limiting — last, see the note on check 3
+        if ($this->checkEnabled('rate_limit')) {
+            if ($this->rateLimit->isExceeded($request->ip)) {
+                $this->handleViolation($request, 'rate_limit', 'Rate limit exceeded');
             }
         }
 
