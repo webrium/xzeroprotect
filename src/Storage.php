@@ -18,6 +18,9 @@ class Storage
     private const DIR_LOGS        = 'logs';
     private const DIR_DNS         = 'dns';
 
+    /** Hex characters kept of a violation key's digest. */
+    private const KEY_LENGTH = 12;
+
     // Minimum time between automatic log-cleanup runs (see dueForLogCleanup()).
     private const LOG_CLEANUP_INTERVAL = 86400;
 
@@ -122,15 +125,27 @@ class Storage
      * inside one legitimate page load must not, by itself, add up to an
      * auto-ban. Pass 0 (the default) to record every call — appropriate for
      * violation types that are each independently suspicious, such as a
-     * blocked path or a payload match. A caller that can fire many times for
-     * a single real event (rate-limit overflow during one burst) should pass
-     * a cooldown so only the first call in that span is recorded.
+     * payload match. A caller that can fire many times for a single real
+     * event (rate-limit overflow during one burst) should pass a cooldown so
+     * only the first call in that span is recorded.
+     *
+     * $key counts DISTINCT things instead of repeats. A violation whose key
+     * is already on the record, inside the window, is not added again. Asking
+     * for ten different sensitive files is a sweep; asking for the same one
+     * ten times is a misconfigured client or a monitor, and must not add up
+     * to a ban by repetition alone. Pass null (the default) to count every
+     * call. The key is stored as a short digest, never the raw value, so a
+     * hostile URI cannot bloat the file.
      *
      * Read, decay, and write happen under one exclusive lock — the same
      * lost-update risk that applied to the rate counter applies here.
      */
-    public function incrementViolation(string $ip, int $decayWindow = 3600, int $cooldown = 0): int
-    {
+    public function incrementViolation(
+        string $ip,
+        int $decayWindow = 3600,
+        int $cooldown = 0,
+        ?string $key = null
+    ): int {
         $handle = @fopen($this->violationFile($ip), 'c+');
 
         if ($handle === false) {
@@ -140,17 +155,19 @@ class Storage
         try {
             flock($handle, LOCK_EX);
 
-            $timestamps = $this->decayedTimestamps($handle, $decayWindow);
-            $now        = time();
-            $last       = $timestamps === [] ? null : $timestamps[count($timestamps) - 1];
+            $entries = $this->decayedViolations($handle, $decayWindow);
+            $now     = time();
+            $last    = $entries === [] ? null : $entries[count($entries) - 1][0];
+            $digest  = $key === null ? null : substr(sha1($key), 0, self::KEY_LENGTH);
+            $seen    = $digest !== null && in_array($digest, array_column($entries, 1), true);
 
-            if ($cooldown <= 0 || $last === null || ($now - $last) >= $cooldown) {
-                $timestamps[] = $now;
+            if (!$seen && ($cooldown <= 0 || $last === null || ($now - $last) >= $cooldown)) {
+                $entries[] = [$now, $digest];
             }
 
-            $this->writeTimestamps($handle, $timestamps);
+            $this->writeViolations($handle, $entries);
 
-            return count($timestamps);
+            return count($entries);
         } finally {
             flock($handle, LOCK_UN);
             fclose($handle);
@@ -167,13 +184,17 @@ class Storage
         $now  = time();
         $data = $this->readJson($file);
 
-        // Self-heals a pre-decay-window violation file (an object with
-        // count/first/last keys) into the new format: 'count' is far smaller
-        // than any real timestamp, so it ages out on the next write and only
-        // the genuine 'first'/'last' timestamps are ever counted meanwhile.
-        $timestamps = is_array($data) ? array_values(array_filter($data, 'is_int')) : [];
+        $count = 0;
 
-        return count(array_filter($timestamps, fn($t) => ($now - $t) < $decayWindow));
+        foreach (is_array($data) ? $data : [] as $entry) {
+            $parsed = $this->parseViolation($entry);
+
+            if ($parsed !== null && ($now - $parsed[0]) < $decayWindow) {
+                $count++;
+            }
+        }
+
+        return $count;
     }
 
     public function resetViolations(string $ip): void
@@ -546,17 +567,16 @@ class Storage
     }
 
     /**
-     * Reads the timestamp list behind an already-locked handle and drops
+     * Reads the violation list behind an already-locked handle and drops
      * entries older than $decayWindow.
      *
-     * Also the self-heal path for a pre-decay-window violation file: an
-     * object with count/first/last keys decodes to an array where 'count' is
-     * far smaller than any real timestamp, so it is filtered out here and
-     * only the genuine 'first'/'last' timestamps survive.
+     * A file written before keys existed holds only bare timestamps and reads
+     * back unchanged. A file written before the decay window existed (an
+     * object with count/first/last keys) still self-heals: see parseViolation().
      *
-     * @return array<int,int>
+     * @return array<int,array{0:int,1:?string}> [timestamp, key digest|null]
      */
-    private function decayedTimestamps($handle, int $decayWindow): array
+    private function decayedViolations($handle, int $decayWindow): array
     {
         $contents = stream_get_contents($handle);
         $data     = is_string($contents) ? json_decode($contents, true) : null;
@@ -566,20 +586,53 @@ class Storage
             return [];
         }
 
-        return array_values(array_filter(
-            $data,
-            fn($t): bool => is_int($t) && ($now - $t) < $decayWindow
-        ));
+        $entries = [];
+
+        foreach ($data as $entry) {
+            $parsed = $this->parseViolation($entry);
+
+            if ($parsed !== null && ($now - $parsed[0]) < $decayWindow) {
+                $entries[] = $parsed;
+            }
+        }
+
+        return $entries;
     }
 
     /**
-     * @param array<int,int> $timestamps
+     * One stored violation: a bare timestamp, or "timestamp:key-digest".
+     * Anything else — including the 'count' of a pre-decay-window file, which
+     * is far smaller than any real timestamp and ages out on the next write —
+     * is not a violation.
+     *
+     * @return array{0:int,1:?string}|null
      */
-    private function writeTimestamps($handle, array $timestamps): void
+    private function parseViolation(mixed $entry): ?array
     {
+        if (is_int($entry)) {
+            return [$entry, null];
+        }
+
+        if (is_string($entry) && preg_match('/^(\d+):([0-9a-f]{' . self::KEY_LENGTH . '})$/', $entry, $m)) {
+            return [(int) $m[1], $m[2]];
+        }
+
+        return null;
+    }
+
+    /**
+     * @param array<int,array{0:int,1:?string}> $entries
+     */
+    private function writeViolations($handle, array $entries): void
+    {
+        $data = array_map(
+            fn(array $e) => $e[1] === null ? $e[0] : $e[0] . ':' . $e[1],
+            $entries
+        );
+
         rewind($handle);
         ftruncate($handle, 0);
-        fwrite($handle, json_encode($timestamps));
+        fwrite($handle, json_encode($data));
         fflush($handle);
     }
 
