@@ -54,9 +54,10 @@ class CheckPriorityTest extends TestCase
     {
         // Mixed sweep: ~40% sensitive-file probes, the rest archive guesses
         // the firewall has no opinion on. Past the limit from the start.
+        // A real sweep tries many different names, not a handful on repeat.
         $uris = [];
         for ($i = 0; $i < 60; $i++) {
-            $uris[] = $i % 5 < 2 ? self::PROBES[$i % 10] : "/archive{$i}.zip";
+            $uris[] = $i % 5 < 2 ? "/site-backup-{$i}.sql" : "/archive{$i}.zip";
         }
 
         $banned = $this->requestsUntilBanned('198.51.100.10', $uris, $this->limit(10));
