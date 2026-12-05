@@ -196,7 +196,12 @@ class XZeroProtect
         // and auto_ban never saw the far stronger signal.
         if ($this->checkEnabled('blocked_path')) {
             if ($this->patterns->isSuspiciousPath($request->uri)) {
-                $this->handleViolation($request, 'blocked_path', 'Suspicious URI: ' . $request->uri);
+                $this->handleViolation(
+                    $request,
+                    'blocked_path',
+                    'Suspicious URI: ' . $request->uri,
+                    strtolower(PatternDetector::normalize($request->path()))
+                );
             }
         }
 
@@ -385,7 +390,12 @@ class XZeroProtect
         return (bool) ($this->checks[$key] ?? true);
     }
 
-    private function handleViolation(Request $request, string $type, string $reason): void
+    /**
+     * @param string|null $key Counts distinct things instead of repeats: a
+     *        violation with a key already on the client's record is blocked
+     *        but not counted again. See Storage::incrementViolation().
+     */
+    private function handleViolation(Request $request, string $type, string $reason, ?string $key = null): void
     {
         $this->logger->log($type, $request, $reason);
 
@@ -407,7 +417,7 @@ class XZeroProtect
             // every window, same as before.
             $cooldown = $type === 'rate_limit' ? $this->rateLimit->getWindow() : 0;
 
-            $violations = $this->storage->incrementViolation($request->ip, $decayWindow, $cooldown);
+            $violations = $this->storage->incrementViolation($request->ip, $decayWindow, $cooldown, $key);
             $threshold  = (int) ($this->autoBan['violations_threshold'] ?? 5);
 
             if ($violations >= $threshold) {
