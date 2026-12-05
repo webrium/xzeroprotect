@@ -252,7 +252,6 @@ class NginxBlockerTest extends TestCase
         $firewall = $this->firewall();
 
         $this->assertNull($firewall->nginx);
-        $this->assertFalse($firewall->syncNginx());
     }
 
     public function test_it_defaults_to_a_file_inside_the_storage_path(): void
@@ -261,6 +260,16 @@ class NginxBlockerTest extends TestCase
 
         $this->assertInstanceOf(NginxBlocker::class, $firewall->nginx);
         $this->assertSame($this->dir . '/storage/nginx-deny.conf', $firewall->nginx->getPath());
+    }
+
+    public function test_the_file_exists_from_the_first_request(): void
+    {
+        // nginx will not start when an include is missing, so waiting for the
+        // first ban to create it would leave a window where it cannot.
+        $this->firewall(['nginx_blocking' => true, 'nginx_deny_path' => $this->file]);
+
+        $this->assertFileExists($this->file);
+        $this->assertSame([], $this->denies());
     }
 
     public function test_the_path_and_the_hook_come_from_config(): void
@@ -274,11 +283,11 @@ class NginxBlockerTest extends TestCase
             },
         ]);
 
+        $calls = 0; // creating the empty file on first use already ran the hook once
         $firewall->ip->banPermanent('203.0.113.7');
-        $firewall->syncNginx();
 
         $this->assertSame($this->file, $firewall->nginx->getPath());
-        $this->assertSame(1, $calls);
+        $this->assertSame(1, $calls, 'a manual permanent ban reaches nginx by itself');
     }
 
     public function test_only_permanent_bans_reach_the_file(): void
@@ -287,19 +296,18 @@ class NginxBlockerTest extends TestCase
 
         $firewall->ip->ban('198.51.100.9', 'temporary', 3600);
         $firewall->ip->banPermanent('203.0.113.7', 'confirmed');
-        $firewall->syncNginx();
 
         $this->assertSame(['deny 203.0.113.7;'], $this->denies(), 'a temporary ban would outlive its expiry in a static file');
     }
 
-    public function test_lifting_a_ban_and_syncing_removes_it(): void
+    public function test_lifting_a_ban_removes_it(): void
     {
         $firewall = $this->firewall(['nginx_blocking' => true, 'nginx_deny_path' => $this->file]);
 
         $firewall->ip->banPermanent('203.0.113.7');
-        $firewall->syncNginx();
+        $this->assertSame(['deny 203.0.113.7;'], $this->denies());
+
         $firewall->ip->unban('203.0.113.7');
-        $firewall->syncNginx();
 
         $this->assertSame([], $this->denies());
     }
@@ -349,6 +357,6 @@ class NginxBlockerTest extends TestCase
         $banned = (new IPManager(new Storage($this->dir . '/storage')))->isBanned('203.0.113.51');
 
         $this->assertTrue($banned, 'the request did ban the address');
-        $this->assertFileDoesNotExist($this->file, 'but a temporary ban never reaches the file');
+        $this->assertSame([], $this->denies(), 'but a temporary ban never reaches the file');
     }
 }
